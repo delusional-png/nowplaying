@@ -79,13 +79,19 @@ class MediaMonitorService : NotificationListenerService() {
             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
             ?: ""
+        val rawArt = meta?.getString(MediaMetadata.METADATA_KEY_ART_URI)
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+            ?: ""
+        val httpArt = if (rawArt.startsWith("https://") || rawArt.startsWith("http://")) rawArt else ""
 
         RuntimeState.setActiveMedia(
             MediaSnapshot(
                 packageName = playing.packageName ?: "",
                 title = title.trim(),
                 artistOrChannel = artist.trim(),
-                isPlaying = true
+                isPlaying = true,
+                artUri = httpArt
             )
         )
     }

@@ -16,10 +16,12 @@ import androidx.core.app.NotificationCompat
 import com.delusional.nowplaying.MainActivity
 import com.delusional.nowplaying.data.ActiveActivity
 import com.delusional.nowplaying.data.ActivityKind
+import com.delusional.nowplaying.data.MediaSnapshot
 import com.delusional.nowplaying.data.PrefsStore
 import com.delusional.nowplaying.data.RuntimeState
 import com.delusional.nowplaying.data.SessionRecord
 import com.delusional.nowplaying.discord.DiscordBridge
+import com.delusional.nowplaying.util.IconResolver
 import com.delusional.nowplaying.util.SystemChecks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,17 @@ class PresenceService : Service() {
         const val ACTION_STOP = "com.delusional.nowplaying.STOP"
         private const val CHANNEL_ID = "nowplaying_presence_channel"
         private const val NOTIF_ID = 1001
+
+        // Keep an active game sticky for 90s if you briefly switch to Discord/browser/another app
+        private const val GAME_STICKY_GRACE_MS = 90_000L
+        // Keep session start timestamps warm for 3 minutes so alt-tabbing doesn't reset the timer
+        private const val TIMER_RESUME_WINDOW_MS = 180_000L
+
+        private val DISCORD_PACKAGES = setOf(
+            "com.discord",
+            "com.discord.canary",
+            "com.discord.ptb"
+        )
 
         fun start(context: Context) {
             val intent = Intent(context, PresenceService::class.java).setAction(ACTION_START)
@@ -63,6 +76,15 @@ class PresenceService : Service() {
 
     private var lastForegroundPkg: String? = null
     private var currentActivity: ActiveActivity? = null
+    private var lastPushedImageUrl: String = ""
+
+    // Sticky game state so brief app switches don't kill your game status
+    private var stickyGamePkg: String? = null
+    private var stickyGameLastSeenMs: Long = 0L
+
+    // Remember recent session start times per package so switching back keeps your timer
+    private data class CachedStart(val startMs: Long, val lastSeenMs: Long)
+    private val recentStarts = mutableMapOf<String, CachedStart>()
 
     override fun onCreate() {
         super.onCreate()
@@ -100,6 +122,8 @@ class PresenceService : Service() {
         finalizeCurrentSession()
         DiscordBridge.clearPresence()
         pill.hide()
+        stickyGamePkg = null
+        lastPushedImageUrl = ""
         RuntimeState.setCurrentActivity(null)
         RuntimeState.setRunning(false)
         RuntimeState.setSdkStatus("Stopped")
@@ -125,11 +149,15 @@ class PresenceService : Service() {
     }
 
     private fun tick() {
+        val now = System.currentTimeMillis()
         val power = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!power.isInteractive) {
             val media = RuntimeState.activeMedia.value
             if (prefs.trackBackgroundMedia && media != null && media.isPlaying && media.packageName in SystemChecks.MUSIC_PACKAGES) {
-                applyDetectedActivity(buildMediaActivity(media.packageName, media.title, media.artistOrChannel, ActivityKind.LISTENING))
+                applyDetectedActivity(
+                    buildMediaActivity(media.packageName, media.title, media.artistOrChannel, ActivityKind.LISTENING, now),
+                    media.artUri
+                )
             } else {
                 clearIfActive()
             }
@@ -141,11 +169,11 @@ class PresenceService : Service() {
             lastForegroundPkg = fgPkg
         }
 
-        val detected = resolveActivity(fgPkg)
+        val (detected, preferredArtUrl) = resolveActivity(fgPkg, now)
         if (detected == null) {
             clearIfActive()
         } else {
-            applyDetectedActivity(detected)
+            applyDetectedActivity(detected, preferredArtUrl)
         }
     }
 
@@ -169,136 +197,237 @@ class PresenceService : Service() {
         return latestPkg
     }
 
-    private fun resolveActivity(fgPkg: String?): ActiveActivity? {
+    private fun getOrResumeStartTime(pkg: String, now: Long): Long {
+        val existing = recentStarts[pkg]
+        val startMs = if (existing != null && (now - existing.lastSeenMs) <= TIMER_RESUME_WINDOW_MS) {
+            existing.startMs
+        } else {
+            now
+        }
+        recentStarts[pkg] = CachedStart(startMs, now)
+        return startMs
+    }
+
+    private fun resolveActivity(fgPkg: String?, now: Long): Pair<ActiveActivity?, String> {
         val overrides = prefs.getOverrides()
         val media = RuntimeState.activeMedia.value
 
-        val isIgnoredFg = fgPkg == null ||
+        // Ignore NowPlaying itself, SystemUI, Discord (so checking your profile never breaks status!), and Home launcher
+        val isUtilityFg = fgPkg == null ||
             fgPkg == packageName ||
             fgPkg == "com.android.systemui" ||
+            fgPkg in DISCORD_PACKAGES ||
             fgPkg in launchers
 
-        if (!isIgnoredFg && fgPkg != null) {
-            val ov = overrides[fgPkg]
-            if (ov != null && !ov.enabled) {
-                return checkBackgroundMedia(media)
-            }
+        // Check if the foreground app is a game
+        val fgOv = fgPkg?.let { overrides[it] }
+        val fgInfo = if (!isUtilityFg && fgPkg != null) {
+            runCatching { packageManager.getApplicationInfo(fgPkg, 0) }.getOrNull()
+        } else null
+        val fgEnabled = fgOv?.enabled != false
+        val fgIsGame = !isUtilityFg && fgPkg != null && fgEnabled &&
+            ((fgOv?.forceGame == true) || (fgInfo != null && SystemChecks.isSystemGame(fgInfo)))
 
-            val appInfo = runCatching { packageManager.getApplicationInfo(fgPkg, 0) }.getOrNull()
-            val defaultLabel = appInfo?.let { packageManager.getApplicationLabel(it).toString() } ?: fgPkg
-            val isGame = (ov?.forceGame == true) || (appInfo != null && SystemChecks.isSystemGame(appInfo))
+        if (fgIsGame && fgPkg != null) {
+            stickyGamePkg = fgPkg
+            stickyGameLastSeenMs = now
+        }
+
+        // If we have an active sticky game within the grace window, keep the game primary
+        // and BUNDLE any active media or secondary app onto it instead of flickering!
+        val activeSticky = stickyGamePkg?.takeIf { (now - stickyGameLastSeenMs) <= GAME_STICKY_GRACE_MS }
+        if (activeSticky != null && (isUtilityFg || !fgIsGame)) {
+            val gameOv = overrides[activeSticky]
+            if (gameOv?.enabled != false) {
+                return buildBundledGameActivity(activeSticky, fgPkg, isUtilityFg, media, overrides, now)
+            }
+        } else if (activeSticky == null) {
+            stickyGamePkg = null
+        }
+
+        if (fgIsGame && fgPkg != null) {
+            return buildBundledGameActivity(fgPkg, null, true, media, overrides, now)
+        }
+
+        if (!isUtilityFg && fgPkg != null && fgEnabled) {
+            val defaultLabel = fgInfo?.let { packageManager.getApplicationLabel(it).toString() } ?: fgPkg
             val isVideo = fgPkg in SystemChecks.VIDEO_PACKAGES
             val isMusic = fgPkg in SystemChecks.MUSIC_PACKAGES
+            val mediaMatches = media != null && media.isPlaying && media.packageName == fgPkg
 
-            val shouldTrack = isGame || isVideo || isMusic || prefs.trackAllApps || (ov?.forceGame == true)
+            val shouldTrack = isVideo || isMusic || mediaMatches || prefs.trackAllApps
             if (shouldTrack) {
-                val displayName = ov?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
+                val displayName = fgOv?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
                 val kind = when {
-                    isGame -> ActivityKind.PLAYING
                     isVideo -> ActivityKind.WATCHING
                     isMusic -> ActivityKind.LISTENING
                     else -> ActivityKind.PLAYING
                 }
 
-                val mediaMatches = media != null && media.isPlaying && media.packageName == fgPkg
                 val details = when {
-                    ov?.customDetails?.isNotBlank() == true -> ov.customDetails
+                    fgOv?.customDetails?.isNotBlank() == true -> fgOv.customDetails
                     mediaMatches && media!!.title.isNotBlank() -> media.title
-                    isVideo -> "Watching $displayName"
-                    isMusic -> "Listening on $displayName"
-                    else -> "On Android"
+                    else -> ""
                 }
                 val state = when {
                     mediaMatches && media!!.artistOrChannel.isNotBlank() -> media.artistOrChannel
-                    isGame -> "Playing on Android"
                     else -> ""
                 }
+                val artUrl = if (mediaMatches) media!!.artUri else ""
 
-                val existing = currentActivity
-                val startTime = if (existing != null && existing.packageName == fgPkg && existing.details == details) {
-                    existing.startTimeMs
-                } else {
-                    System.currentTimeMillis()
-                }
-
-                return ActiveActivity(
-                    packageName = fgPkg,
-                    displayName = displayName,
-                    details = details,
-                    state = state,
-                    kind = kind,
-                    startTimeMs = startTime
+                return Pair(
+                    ActiveActivity(
+                        packageName = fgPkg,
+                        displayName = displayName,
+                        details = details,
+                        state = state,
+                        kind = kind,
+                        startTimeMs = getOrResumeStartTime(fgPkg, now)
+                    ),
+                    artUrl
                 )
             }
         }
 
-        return checkBackgroundMedia(media)
+        // Fall back to background media (e.g., Spotify/YouTube/Firefox playing while on Home/Discord)
+        if (prefs.trackBackgroundMedia && media != null && media.isPlaying && media.packageName.isNotBlank()) {
+            val kind = when (media.packageName) {
+                in SystemChecks.VIDEO_PACKAGES -> ActivityKind.WATCHING
+                in SystemChecks.MUSIC_PACKAGES -> ActivityKind.LISTENING
+                else -> ActivityKind.PLAYING
+            }
+            return Pair(
+                buildMediaActivity(media.packageName, media.title, media.artistOrChannel, kind, now),
+                media.artUri
+            )
+        }
+
+        // If user just opened Discord to check their profile, keep previous activity alive briefly
+        if (fgPkg in DISCORD_PACKAGES && currentActivity != null) {
+            return Pair(currentActivity, lastPushedImageUrl)
+        }
+
+        return Pair(null, "")
     }
 
-    private fun checkBackgroundMedia(media: com.delusional.nowplaying.data.MediaSnapshot?): ActiveActivity? {
-        if (!prefs.trackBackgroundMedia || media == null || !media.isPlaying) return null
-        val pkg = media.packageName
-        if (pkg.isBlank()) return null
-        val kind = if (pkg in SystemChecks.VIDEO_PACKAGES) ActivityKind.WATCHING else ActivityKind.LISTENING
-        return buildMediaActivity(pkg, media.title, media.artistOrChannel, kind)
+    private fun buildBundledGameActivity(
+        gamePkg: String,
+        secondaryFgPkg: String?,
+        isUtilityFg: Boolean,
+        media: MediaSnapshot?,
+        overrides: Map<String, com.delusional.nowplaying.data.AppOverride>,
+        now: Long
+    ): Pair<ActiveActivity, String> {
+        val ov = overrides[gamePkg]
+        val appInfo = runCatching { packageManager.getApplicationInfo(gamePkg, 0) }.getOrNull()
+        val defaultLabel = appInfo?.let { packageManager.getApplicationLabel(it).toString() } ?: gamePkg
+        val displayName = ov?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
+
+        // Clean card: NO "On Android" / "Playing on Android"!
+        // Only show a subtitle if the user set a custom one OR if media / another app is bundled.
+        var details = ov?.customDetails?.trim() ?: ""
+        var state = ""
+
+        if (media != null && media.isPlaying && media.packageName != gamePkg && media.title.isNotBlank()) {
+            if (details.isBlank()) {
+                details = "🎵 ${media.title}"
+            } else {
+                state = "🎵 ${media.title}"
+            }
+            if (state.isBlank() && media.artistOrChannel.isNotBlank()) {
+                state = media.artistOrChannel
+            }
+        } else if (!isUtilityFg && secondaryFgPkg != null && secondaryFgPkg != gamePkg) {
+            val secInfo = runCatching { packageManager.getApplicationInfo(secondaryFgPkg, 0) }.getOrNull()
+            val secLabel = overrides[secondaryFgPkg]?.customName?.takeIf { it.isNotBlank() }
+                ?: secInfo?.let { packageManager.getApplicationLabel(it).toString() }
+            if (!secLabel.isNullOrBlank() && details.isBlank()) {
+                details = "Also in $secLabel"
+            }
+        }
+
+        return Pair(
+            ActiveActivity(
+                packageName = gamePkg,
+                displayName = displayName,
+                details = details,
+                state = state,
+                kind = ActivityKind.PLAYING,
+                startTimeMs = getOrResumeStartTime(gamePkg, now)
+            ),
+            ""
+        )
     }
 
     private fun buildMediaActivity(
         pkg: String,
         title: String,
         artist: String,
-        kind: ActivityKind
+        kind: ActivityKind,
+        now: Long
     ): ActiveActivity {
         val ov = prefs.getOverrides()[pkg]
         val appInfo = runCatching { packageManager.getApplicationInfo(pkg, 0) }.getOrNull()
         val label = ov?.customName?.takeIf { it.isNotBlank() }
             ?: appInfo?.let { packageManager.getApplicationLabel(it).toString() }
             ?: pkg
-        val details = title.ifBlank { label }
-        val existing = currentActivity
-        val startTime = if (existing != null && existing.packageName == pkg && existing.details == details) {
-            existing.startTimeMs
-        } else {
-            System.currentTimeMillis()
-        }
         return ActiveActivity(
             packageName = pkg,
             displayName = label,
-            details = details,
+            details = title,
             state = artist,
             kind = kind,
-            startTimeMs = startTime
+            startTimeMs = getOrResumeStartTime(pkg, now)
         )
     }
 
-    private fun applyDetectedActivity(next: ActiveActivity) {
+    private fun applyDetectedActivity(next: ActiveActivity, preferredArtUrl: String) {
+        val ov = prefs.getOverrides()[next.packageName]
+        val resolvedImage = when {
+            !ov?.customImageUrl.isNullOrBlank() -> ov!!.customImageUrl
+            preferredArtUrl.isNotBlank() -> preferredArtUrl
+            else -> IconResolver.getCachedIconUrl(this, next.packageName) ?: ""
+        }
+
         val prev = currentActivity
         val changed = prev == null ||
             prev.packageName != next.packageName ||
             prev.displayName != next.displayName ||
             prev.details != next.details ||
             prev.state != next.state ||
-            prev.kind != next.kind
+            prev.kind != next.kind ||
+            resolvedImage != lastPushedImageUrl
 
         if (changed) {
             if (prev != null && prev.packageName != next.packageName) {
                 finalizeCurrentSession()
             }
             currentActivity = next
+            lastPushedImageUrl = resolvedImage
             RuntimeState.setCurrentActivity(next)
 
-            val ov = prefs.getOverrides()[next.packageName]
             DiscordBridge.updatePresence(
                 activityType = next.kind.discordType,
                 name = next.displayName,
                 details = next.details,
                 state = next.state,
                 startTimeMs = next.startTimeMs,
-                largeImage = ov?.customImageUrl ?: "",
+                largeImage = resolvedImage,
                 largeText = next.displayName
             )
             updateNotification("${next.kind.verb} ${next.displayName}" +
                 if (next.details.isNotBlank() && next.details != next.displayName) " • ${next.details}" else "")
+        }
+
+        // If we don't have an icon URL yet, fetch the Play Store icon in the background
+        if (resolvedImage.isBlank() && !IconResolver.isKnown(this, next.packageName)) {
+            val targetPkg = next.packageName
+            scope.launch {
+                val fetched = IconResolver.fetchPlayStoreIconUrl(this@PresenceService, targetPkg)
+                if (!fetched.isNullOrBlank() && currentActivity?.packageName == targetPkg) {
+                    applyDetectedActivity(currentActivity!!, fetched)
+                }
+            }
         }
 
         pill.update(currentActivity, prefs.showFloatingPill)
@@ -308,6 +437,7 @@ class PresenceService : Service() {
         if (currentActivity != null) {
             finalizeCurrentSession()
             currentActivity = null
+            lastPushedImageUrl = ""
             RuntimeState.setCurrentActivity(null)
             DiscordBridge.clearPresence()
             updateNotification("Idle — waiting for a game or app")

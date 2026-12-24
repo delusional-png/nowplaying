@@ -8,7 +8,8 @@ data class MediaSnapshot(
     val packageName: String,
     val title: String,
     val artistOrChannel: String,
-    val isPlaying: Boolean
+    val isPlaying: Boolean,
+    val artUri: String = ""
 )
 
 object RuntimeState {
