@@ -21,6 +21,7 @@ import com.delusional.nowplaying.data.PrefsStore
 import com.delusional.nowplaying.data.RuntimeState
 import com.delusional.nowplaying.data.SessionRecord
 import com.delusional.nowplaying.discord.DiscordBridge
+import com.delusional.nowplaying.util.DiscordGameCatalog
 import com.delusional.nowplaying.util.IconResolver
 import com.delusional.nowplaying.util.SystemChecks
 import kotlinx.coroutines.CoroutineScope
@@ -40,15 +41,37 @@ class PresenceService : Service() {
         private const val CHANNEL_ID = "nowplaying_presence_channel"
         private const val NOTIF_ID = 1001
 
-        // Keep an active game sticky for 90s if you briefly switch to Discord/browser/another app
-        private const val GAME_STICKY_GRACE_MS = 90_000L
-        // Keep session start timestamps warm for 3 minutes so alt-tabbing doesn't reset the timer
-        private const val TIMER_RESUME_WINDOW_MS = 180_000L
+        // Keep session start timestamps warm for 2 minutes so quick alt-tabbing doesn't reset the timer
+        private const val TIMER_RESUME_WINDOW_MS = 120_000L
 
         private val DISCORD_PACKAGES = setOf(
             "com.discord",
             "com.discord.canary",
             "com.discord.ptb"
+        )
+
+        private val BROWSER_PACKAGES = setOf(
+            "org.mozilla.firefox",
+            "org.mozilla.firefox_beta",
+            "org.mozilla.fenix",
+            "org.mozilla.focus",
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+            "com.brave.browser",
+            "com.microsoft.emmx",
+            "com.opera.browser",
+            "com.opera.gx",
+            "com.opera.mini.native",
+            "com.kiwibrowser.browser",
+            "com.sec.android.app.sbrowser",
+            "com.vivaldi.browser",
+            "com.duckduckgo.mobile.android",
+            "org.torproject.torbrowser",
+            "com.UCMobile.intl",
+            "com.heytap.browser",
+            "com.coloros.browser"
         )
 
         fun start(context: Context) {
@@ -77,12 +100,8 @@ class PresenceService : Service() {
     private var lastForegroundPkg: String? = null
     private var currentActivity: ActiveActivity? = null
     private var lastPushedImageUrl: String = ""
+    private var lastPushedAppId: Long = 0L
 
-    // Sticky game state so brief app switches don't kill your game status
-    private var stickyGamePkg: String? = null
-    private var stickyGameLastSeenMs: Long = 0L
-
-    // Remember recent session start times per package so switching back keeps your timer
     private data class CachedStart(val startMs: Long, val lastSeenMs: Long)
     private val recentStarts = mutableMapOf<String, CachedStart>()
 
@@ -101,9 +120,11 @@ class PresenceService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIF_ID, buildNotification("Waiting for app or game…"))
+        startForeground(NOTIF_ID, buildNotification("Waiting for a game or app…"))
         RuntimeState.setRunning(true)
         DiscordBridge.init(prefs.discordAppId)
+        lastPushedAppId = prefs.discordAppId
+        scope.launch { DiscordGameCatalog.ensureLoaded(this@PresenceService) }
         startLoops()
         return START_STICKY
     }
@@ -122,7 +143,6 @@ class PresenceService : Service() {
         finalizeCurrentSession()
         DiscordBridge.clearPresence()
         pill.hide()
-        stickyGamePkg = null
         lastPushedImageUrl = ""
         RuntimeState.setCurrentActivity(null)
         RuntimeState.setRunning(false)
@@ -148,15 +168,37 @@ class PresenceService : Service() {
         }
     }
 
+    private fun isPrivateOrBlockedMedia(media: MediaSnapshot?): Boolean {
+        if (media == null || !media.isPlaying || media.packageName.isBlank()) return true
+        if (prefs.ignoreBrowsers && media.packageName in BROWSER_PACKAGES) return true
+        val t = media.title.trim().lowercase()
+        val a = media.artistOrChannel.trim().lowercase()
+        // Never leak browser private/incognito tab placeholders
+        if (media.packageName in BROWSER_PACKAGES) {
+            if (t.isBlank() ||
+                t == "a site is playing media" ||
+                t.contains("private browsing") ||
+                t.contains("incognito") ||
+                t.contains("private tab") ||
+                a.contains("private browsing") ||
+                a.contains("incognito")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun tick() {
         val now = System.currentTimeMillis()
         val power = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!power.isInteractive) {
             val media = RuntimeState.activeMedia.value
-            if (prefs.trackBackgroundMedia && media != null && media.isPlaying && media.packageName in SystemChecks.MUSIC_PACKAGES) {
+            if (prefs.trackBackgroundMedia && !isPrivateOrBlockedMedia(media) && media!!.packageName in SystemChecks.MUSIC_PACKAGES) {
                 applyDetectedActivity(
                     buildMediaActivity(media.packageName, media.title, media.artistOrChannel, ActivityKind.LISTENING, now),
-                    media.artUri
+                    media.artUri,
+                    isGame = false
                 )
             } else {
                 clearIfActive()
@@ -169,13 +211,19 @@ class PresenceService : Service() {
             lastForegroundPkg = fgPkg
         }
 
-        val (detected, preferredArtUrl) = resolveActivity(fgPkg, now)
-        if (detected == null) {
+        val resolved = resolveActivity(fgPkg, now)
+        if (resolved == null) {
             clearIfActive()
         } else {
-            applyDetectedActivity(detected, preferredArtUrl)
+            applyDetectedActivity(resolved.activity, resolved.preferredArtUrl, resolved.isGame)
         }
     }
+
+    private data class ResolvedResult(
+        val activity: ActiveActivity,
+        val preferredArtUrl: String,
+        val isGame: Boolean
+    )
 
     private fun detectForegroundPackage(): String? {
         if (!SystemChecks.hasUsageAccess(this)) return null
@@ -208,75 +256,84 @@ class PresenceService : Service() {
         return startMs
     }
 
-    private fun resolveActivity(fgPkg: String?, now: Long): Pair<ActiveActivity?, String> {
+    private fun resolveActivity(fgPkg: String?, now: Long): ResolvedResult? {
         val overrides = prefs.getOverrides()
-        val media = RuntimeState.activeMedia.value
+        val rawMedia = RuntimeState.activeMedia.value
+        val safeMedia = if (isPrivateOrBlockedMedia(rawMedia)) null else rawMedia
 
-        // Ignore NowPlaying itself, SystemUI, Discord (so checking your profile never breaks status!), and Home launcher
-        val isUtilityFg = fgPkg == null ||
+        // While peeking at Discord or NowPlaying itself, keep the current status alive
+        // so checking your own profile doesn't wipe it.
+        if ((fgPkg in DISCORD_PACKAGES || fgPkg == packageName || fgPkg == "com.android.systemui") && currentActivity != null) {
+            val prev = currentActivity!!
+            val prevIsGame = prev.kind == ActivityKind.PLAYING && prev.packageName !in BROWSER_PACKAGES
+            return ResolvedResult(prev, lastPushedImageUrl, prevIsGame)
+        }
+
+        // Home screen / launcher: immediately clear any closed game (no 90s stuck icon!),
+        // only fall back to dedicated background music (e.g. Spotify) if enabled.
+        val isHomeOrSystem = fgPkg == null ||
+            fgPkg in launchers ||
             fgPkg == packageName ||
             fgPkg == "com.android.systemui" ||
-            fgPkg in DISCORD_PACKAGES ||
-            fgPkg in launchers
+            fgPkg in DISCORD_PACKAGES
 
-        // Check if the foreground app is a game
-        val fgOv = fgPkg?.let { overrides[it] }
-        val fgInfo = if (!isUtilityFg && fgPkg != null) {
-            runCatching { packageManager.getApplicationInfo(fgPkg, 0) }.getOrNull()
-        } else null
-        val fgEnabled = fgOv?.enabled != false
-        val fgIsGame = !isUtilityFg && fgPkg != null && fgEnabled &&
-            ((fgOv?.forceGame == true) || (fgInfo != null && SystemChecks.isSystemGame(fgInfo)))
-
-        if (fgIsGame && fgPkg != null) {
-            stickyGamePkg = fgPkg
-            stickyGameLastSeenMs = now
-        }
-
-        // If we have an active sticky game within the grace window, keep the game primary
-        // and BUNDLE any active media or secondary app onto it instead of flickering!
-        val activeSticky = stickyGamePkg?.takeIf { (now - stickyGameLastSeenMs) <= GAME_STICKY_GRACE_MS }
-        if (activeSticky != null && (isUtilityFg || !fgIsGame)) {
-            val gameOv = overrides[activeSticky]
-            if (gameOv?.enabled != false) {
-                return buildBundledGameActivity(activeSticky, fgPkg, isUtilityFg, media, overrides, now)
+        if (!isHomeOrSystem && fgPkg != null) {
+            // Respect Ignore Browsers setting for private-tab safety
+            if (prefs.ignoreBrowsers && fgPkg in BROWSER_PACKAGES) {
+                return null
             }
-        } else if (activeSticky == null) {
-            stickyGamePkg = null
-        }
 
-        if (fgIsGame && fgPkg != null) {
-            return buildBundledGameActivity(fgPkg, null, true, media, overrides, now)
-        }
+            val fgOv = overrides[fgPkg]
+            if (fgOv?.enabled == false) {
+                return null
+            }
 
-        if (!isUtilityFg && fgPkg != null && fgEnabled) {
+            val fgInfo = runCatching { packageManager.getApplicationInfo(fgPkg, 0) }.getOrNull()
             val defaultLabel = fgInfo?.let { packageManager.getApplicationLabel(it).toString() } ?: fgPkg
+            val displayName = fgOv?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
+            val isGame = (fgOv?.forceGame == true) || (fgInfo != null && SystemChecks.isSystemGame(fgInfo))
+
+            // 1. Clean game card: NEVER mix background YouTube/music titles onto a game!
+            if (isGame) {
+                return ResolvedResult(
+                    activity = ActiveActivity(
+                        packageName = fgPkg,
+                        displayName = displayName,
+                        details = fgOv?.customDetails?.trim() ?: "",
+                        state = "",
+                        kind = ActivityKind.PLAYING,
+                        startTimeMs = getOrResumeStartTime(fgPkg, now)
+                    ),
+                    preferredArtUrl = "",
+                    isGame = true
+                )
+            }
+
+            // 2. Non-game foreground app (YouTube, Spotify, or tracked app)
             val isVideo = fgPkg in SystemChecks.VIDEO_PACKAGES
             val isMusic = fgPkg in SystemChecks.MUSIC_PACKAGES
-            val mediaMatches = media != null && media.isPlaying && media.packageName == fgPkg
+            val mediaMatches = safeMedia != null && safeMedia.packageName == fgPkg
 
             val shouldTrack = isVideo || isMusic || mediaMatches || prefs.trackAllApps
             if (shouldTrack) {
-                val displayName = fgOv?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
                 val kind = when {
                     isVideo -> ActivityKind.WATCHING
                     isMusic -> ActivityKind.LISTENING
                     else -> ActivityKind.PLAYING
                 }
-
                 val details = when {
                     fgOv?.customDetails?.isNotBlank() == true -> fgOv.customDetails
-                    mediaMatches && media!!.title.isNotBlank() -> media.title
+                    mediaMatches && safeMedia!!.title.isNotBlank() -> safeMedia.title
                     else -> ""
                 }
                 val state = when {
-                    mediaMatches && media!!.artistOrChannel.isNotBlank() -> media.artistOrChannel
+                    mediaMatches && safeMedia!!.artistOrChannel.isNotBlank() -> safeMedia.artistOrChannel
                     else -> ""
                 }
-                val artUrl = if (mediaMatches) media!!.artUri else ""
+                val artUrl = if (mediaMatches) safeMedia!!.artUri else ""
 
-                return Pair(
-                    ActiveActivity(
+                return ResolvedResult(
+                    activity = ActiveActivity(
                         packageName = fgPkg,
                         displayName = displayName,
                         details = details,
@@ -284,79 +341,27 @@ class PresenceService : Service() {
                         kind = kind,
                         startTimeMs = getOrResumeStartTime(fgPkg, now)
                     ),
-                    artUrl
+                    preferredArtUrl = artUrl,
+                    isGame = false
                 )
             }
         }
 
-        // Fall back to background media (e.g., Spotify/YouTube/Firefox playing while on Home/Discord)
-        if (prefs.trackBackgroundMedia && media != null && media.isPlaying && media.packageName.isNotBlank()) {
-            val kind = when (media.packageName) {
+        // 3. Background music/media fallback (only when on Home / untracked app, and browsers are filtered when ignoreBrowsers=true)
+        if (prefs.trackBackgroundMedia && safeMedia != null) {
+            val kind = when (safeMedia.packageName) {
                 in SystemChecks.VIDEO_PACKAGES -> ActivityKind.WATCHING
                 in SystemChecks.MUSIC_PACKAGES -> ActivityKind.LISTENING
                 else -> ActivityKind.PLAYING
             }
-            return Pair(
-                buildMediaActivity(media.packageName, media.title, media.artistOrChannel, kind, now),
-                media.artUri
+            return ResolvedResult(
+                activity = buildMediaActivity(safeMedia.packageName, safeMedia.title, safeMedia.artistOrChannel, kind, now),
+                preferredArtUrl = safeMedia.artUri,
+                isGame = false
             )
         }
 
-        // If user just opened Discord to check their profile, keep previous activity alive briefly
-        if (fgPkg in DISCORD_PACKAGES && currentActivity != null) {
-            return Pair(currentActivity, lastPushedImageUrl)
-        }
-
-        return Pair(null, "")
-    }
-
-    private fun buildBundledGameActivity(
-        gamePkg: String,
-        secondaryFgPkg: String?,
-        isUtilityFg: Boolean,
-        media: MediaSnapshot?,
-        overrides: Map<String, com.delusional.nowplaying.data.AppOverride>,
-        now: Long
-    ): Pair<ActiveActivity, String> {
-        val ov = overrides[gamePkg]
-        val appInfo = runCatching { packageManager.getApplicationInfo(gamePkg, 0) }.getOrNull()
-        val defaultLabel = appInfo?.let { packageManager.getApplicationLabel(it).toString() } ?: gamePkg
-        val displayName = ov?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
-
-        // Clean card: NO "On Android" / "Playing on Android"!
-        // Only show a subtitle if the user set a custom one OR if media / another app is bundled.
-        var details = ov?.customDetails?.trim() ?: ""
-        var state = ""
-
-        if (media != null && media.isPlaying && media.packageName != gamePkg && media.title.isNotBlank()) {
-            if (details.isBlank()) {
-                details = "🎵 ${media.title}"
-            } else {
-                state = "🎵 ${media.title}"
-            }
-            if (state.isBlank() && media.artistOrChannel.isNotBlank()) {
-                state = media.artistOrChannel
-            }
-        } else if (!isUtilityFg && secondaryFgPkg != null && secondaryFgPkg != gamePkg) {
-            val secInfo = runCatching { packageManager.getApplicationInfo(secondaryFgPkg, 0) }.getOrNull()
-            val secLabel = overrides[secondaryFgPkg]?.customName?.takeIf { it.isNotBlank() }
-                ?: secInfo?.let { packageManager.getApplicationLabel(it).toString() }
-            if (!secLabel.isNullOrBlank() && details.isBlank()) {
-                details = "Also in $secLabel"
-            }
-        }
-
-        return Pair(
-            ActiveActivity(
-                packageName = gamePkg,
-                displayName = displayName,
-                details = details,
-                state = state,
-                kind = ActivityKind.PLAYING,
-                startTimeMs = getOrResumeStartTime(gamePkg, now)
-            ),
-            ""
-        )
+        return null
     }
 
     private fun buildMediaActivity(
@@ -381,12 +386,21 @@ class PresenceService : Service() {
         )
     }
 
-    private fun applyDetectedActivity(next: ActiveActivity, preferredArtUrl: String) {
+    private fun applyDetectedActivity(next: ActiveActivity, preferredArtUrl: String, isGame: Boolean) {
         val ov = prefs.getOverrides()[next.packageName]
+        val officialGameId = if (isGame && prefs.useOfficialGameIds) {
+            DiscordGameCatalog.lookupAppId(next.displayName)
+        } else null
+        val targetAppId = officialGameId ?: prefs.discordAppId
+
+        // When matched to an official Discord Game ID, let Discord render its own official game icon,
+        // Streaks, Recent Activity, View Game Profile, and Play button (unless user set a custom image URL).
+        val cacheKey = if (isGame) "steam:${next.displayName}" else "play:${next.packageName}"
         val resolvedImage = when {
             !ov?.customImageUrl.isNullOrBlank() -> ov!!.customImageUrl
+            officialGameId != null -> ""
             preferredArtUrl.isNotBlank() -> preferredArtUrl
-            else -> IconResolver.getCachedIconUrl(this, next.packageName) ?: ""
+            else -> IconResolver.getCachedIconUrl(this, cacheKey) ?: ""
         }
 
         val prev = currentActivity
@@ -396,11 +410,16 @@ class PresenceService : Service() {
             prev.details != next.details ||
             prev.state != next.state ||
             prev.kind != next.kind ||
-            resolvedImage != lastPushedImageUrl
+            resolvedImage != lastPushedImageUrl ||
+            targetAppId != lastPushedAppId
 
         if (changed) {
             if (prev != null && prev.packageName != next.packageName) {
                 finalizeCurrentSession()
+            }
+            if (targetAppId != lastPushedAppId) {
+                DiscordBridge.init(targetAppId)
+                lastPushedAppId = targetAppId
             }
             currentActivity = next
             lastPushedImageUrl = resolvedImage
@@ -413,19 +432,25 @@ class PresenceService : Service() {
                 state = next.state,
                 startTimeMs = next.startTimeMs,
                 largeImage = resolvedImage,
-                largeText = next.displayName
+                largeText = if (resolvedImage.isNotBlank()) next.displayName else ""
             )
             updateNotification("${next.kind.verb} ${next.displayName}" +
                 if (next.details.isNotBlank() && next.details != next.displayName) " • ${next.details}" else "")
         }
 
-        // If we don't have an icon URL yet, fetch the Play Store icon in the background
-        if (resolvedImage.isBlank() && !IconResolver.isKnown(this, next.packageName)) {
+        // For non-official games/apps without an icon yet, fetch from Steam (for games) or Play Store in background
+        if (officialGameId == null && resolvedImage.isBlank() && !IconResolver.isKnown(this, cacheKey)) {
             val targetPkg = next.packageName
+            val targetName = next.displayName
             scope.launch {
-                val fetched = IconResolver.fetchPlayStoreIconUrl(this@PresenceService, targetPkg)
+                val fetched = IconResolver.fetchBestIconUrl(
+                    context = this@PresenceService,
+                    packageName = targetPkg,
+                    displayName = targetName,
+                    preferSteam = isGame
+                )
                 if (!fetched.isNullOrBlank() && currentActivity?.packageName == targetPkg) {
-                    applyDetectedActivity(currentActivity!!, fetched)
+                    applyDetectedActivity(currentActivity!!, fetched, isGame)
                 }
             }
         }

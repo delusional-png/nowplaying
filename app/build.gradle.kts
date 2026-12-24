@@ -26,8 +26,8 @@ android {
         applicationId = "com.delusional.nowplaying"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -44,6 +44,18 @@ android {
         }
     }
 
+    signingConfigs {
+        create("persistent") {
+            val ks = file("nowplaying.jks")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = "nowplaying123"
+                keyAlias = "nowplaying"
+                keyPassword = "nowplaying123"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -51,9 +63,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (file("nowplaying.jks").exists()) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
         debug {
             isMinifyEnabled = false
+            if (file("nowplaying.jks").exists()) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
         }
     }
 

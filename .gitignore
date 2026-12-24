@@ -11,3 +11,4 @@
 gen_nowplaying.py
 
 app/libs/*.aar
+*.jks

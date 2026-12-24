@@ -54,18 +54,20 @@ Java_com_delusional_nowplaying_discord_DiscordBridge_nativeInit(
         return;
     }
     g_appId = uid;
-    g_client = std::make_shared<discordpp::Client>();
-    g_client->AddLogCallback(
-        [](std::string message, discordpp::LoggingSeverity severity) {
-            if (severity >= discordpp::LoggingSeverity::Warning) {
-                LOGI("[SDK %d] %s", static_cast<int>(severity), message.c_str());
-            }
-        },
-        discordpp::LoggingSeverity::Warning
-    );
+    if (!g_client) {
+        g_client = std::make_shared<discordpp::Client>();
+        g_client->AddLogCallback(
+            [](std::string message, discordpp::LoggingSeverity severity) {
+                if (severity >= discordpp::LoggingSeverity::Warning) {
+                    LOGI("[SDK %d] %s", static_cast<int>(severity), message.c_str());
+                }
+            },
+            discordpp::LoggingSeverity::Warning
+        );
+    }
     g_client->SetApplicationId(uid);
     setLastStatus("SDK ready (App ID " + std::to_string(uid) + ")");
-    LOGI("Discord Social SDK initialized with App ID %llu", static_cast<unsigned long long>(uid));
+    LOGI("Discord Social SDK using App ID %llu", static_cast<unsigned long long>(uid));
 }
 
 extern "C" JNIEXPORT void JNICALL

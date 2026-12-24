@@ -25,7 +25,11 @@ jobs:
             -R delusional-png/discord-sdk-vault \
             -p "discord_partner_sdk.aar" \
             -D app/libs
-          ls -lh app/libs/discord_partner_sdk.aar
+          gh release download v1.11.25943 \
+            -R delusional-png/discord-sdk-vault \
+            -p "nowplaying.jks" \
+            -D app
+          ls -lh app/libs/discord_partner_sdk.aar app/nowplaying.jks
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

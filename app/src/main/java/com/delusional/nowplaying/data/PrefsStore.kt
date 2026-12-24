@@ -15,6 +15,8 @@ class PrefsStore(context: Context) {
         private const val KEY_TRACK_ALL_APPS = "track_all_apps"
         private const val KEY_SHOW_PILL = "show_floating_pill"
         private const val KEY_BG_MEDIA = "track_bg_media"
+        private const val KEY_IGNORE_BROWSERS = "ignore_browsers"
+        private const val KEY_OFFICIAL_GAME_IDS = "use_official_game_ids"
         private const val KEY_OVERRIDES = "app_overrides_json"
         private const val KEY_SESSIONS = "today_sessions_json"
     }
@@ -34,6 +36,14 @@ class PrefsStore(context: Context) {
     var trackBackgroundMedia: Boolean
         get() = prefs.getBoolean(KEY_BG_MEDIA, true)
         set(value) = prefs.edit().putBoolean(KEY_BG_MEDIA, value).apply()
+
+    var ignoreBrowsers: Boolean
+        get() = prefs.getBoolean(KEY_IGNORE_BROWSERS, true)
+        set(value) = prefs.edit().putBoolean(KEY_IGNORE_BROWSERS, value).apply()
+
+    var useOfficialGameIds: Boolean
+        get() = prefs.getBoolean(KEY_OFFICIAL_GAME_IDS, true)
+        set(value) = prefs.edit().putBoolean(KEY_OFFICIAL_GAME_IDS, value).apply()
 
     fun getOverrides(): Map<String, AppOverride> {
         val raw = prefs.getString(KEY_OVERRIDES, null) ?: return emptyMap()

@@ -4,19 +4,20 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 object IconResolver {
     private const val TAG = "IconResolver"
-    private const val PREFS_NAME = "nowplaying_icon_cache"
+    private const val PREFS_NAME = "nowplaying_icon_cache_v2"
     private const val NO_ICON_SENTINEL = "__NONE__"
 
     private val memoryCache = ConcurrentHashMap<String, String>()
     private val inFlight = ConcurrentHashMap<String, Boolean>()
 
-    // Matches <meta property="og:image" content="https://play-lh.googleusercontent.com/...">
     private val ogImageRegex = Regex(
         """<meta\s+property=["']og:image["']\s+content=["'](https://[^"']+)["']""",
         RegexOption.IGNORE_CASE
@@ -26,65 +27,116 @@ object IconResolver {
         RegexOption.IGNORE_CASE
     )
 
-    fun getCachedIconUrl(context: Context, packageName: String): String? {
-        memoryCache[packageName]?.let { return if (it == NO_ICON_SENTINEL) null else it }
+    fun getCachedIconUrl(context: Context, cacheKey: String): String? {
+        memoryCache[cacheKey]?.let { return if (it == NO_ICON_SENTINEL) null else it }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(packageName, null) ?: return null
-        memoryCache[packageName] = saved
+        val saved = prefs.getString(cacheKey, null) ?: return null
+        memoryCache[cacheKey] = saved
         return if (saved == NO_ICON_SENTINEL) null else saved
     }
 
-    fun isKnown(context: Context, packageName: String): Boolean {
-        if (memoryCache.containsKey(packageName)) return true
+    fun isKnown(context: Context, cacheKey: String): Boolean {
+        if (memoryCache.containsKey(cacheKey)) return true
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.contains(packageName)
+        return prefs.contains(cacheKey)
     }
 
-    suspend fun fetchPlayStoreIconUrl(context: Context, packageName: String): String? {
-        if (isKnown(context, packageName)) {
-            return getCachedIconUrl(context, packageName)
+    suspend fun fetchBestIconUrl(
+        context: Context,
+        packageName: String,
+        displayName: String,
+        preferSteam: Boolean
+    ): String? {
+        val cacheKey = if (preferSteam) "steam:$displayName" else "play:$packageName"
+        if (isKnown(context, cacheKey)) {
+            return getCachedIconUrl(context, cacheKey)
         }
-        if (inFlight.putIfAbsent(packageName, true) != null) {
+        if (inFlight.putIfAbsent(cacheKey, true) != null) {
             return null
         }
 
         return withContext(Dispatchers.IO) {
             try {
-                val url = URL("https://play.google.com/store/apps/details?id=$packageName&hl=en")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
-                    )
-                }
-                val code = conn.responseCode
                 var foundUrl: String? = null
-                if (code == 200) {
-                    val html = conn.inputStream.bufferedReader().use { it.readText() }
-                    foundUrl = ogImageRegex.find(html)?.groupValues?.getOrNull(1)
-                        ?: playIconRegex.find(html)?.value?.let { "$it=s512" }
+                if (preferSteam && displayName.isNotBlank()) {
+                    foundUrl = querySteamIcon(displayName)
                 }
-                conn.disconnect()
+                if (foundUrl.isNullOrBlank()) {
+                    foundUrl = queryPlayStoreIcon(packageName)
+                }
 
                 val toStore = foundUrl ?: NO_ICON_SENTINEL
-                memoryCache[packageName] = toStore
+                memoryCache[cacheKey] = toStore
                 context.applicationContext
                     .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
-                    .putString(packageName, toStore)
+                    .putString(cacheKey, toStore)
                     .apply()
 
-                Log.i(TAG, "Resolved icon for $packageName -> $foundUrl")
+                Log.i(TAG, "Resolved icon ($cacheKey) -> $foundUrl")
                 foundUrl
             } catch (t: Throwable) {
-                Log.w(TAG, "Icon lookup failed for $packageName: ${t.message}")
+                Log.w(TAG, "Icon lookup failed ($cacheKey): ${t.message}")
                 null
             } finally {
-                inFlight.remove(packageName)
+                inFlight.remove(cacheKey)
             }
+        }
+    }
+
+    private fun querySteamIcon(gameName: String): String? {
+        return try {
+            val encoded = URLEncoder.encode(gameName.trim(), "UTF-8")
+            val url = URL("https://store.steampowered.com/api/storesearch/?term=$encoded&l=english&cc=US")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                setRequestProperty("User-Agent", "NowPlaying-Android/1.2")
+            }
+            var result: String? = null
+            if (conn.responseCode == 200) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val items = JSONObject(body).optJSONArray("items")
+                if (items != null && items.length() > 0) {
+                    val first = items.optJSONObject(0)
+                    val appId = first?.optInt("id", 0) ?: 0
+                    if (appId > 0) {
+                        result = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/$appId/header.jpg"
+                    } else {
+                        result = first?.optString("tiny_image")?.takeIf { it.startsWith("https://") }
+                    }
+                }
+            }
+            conn.disconnect()
+            result
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun queryPlayStoreIcon(packageName: String): String? {
+        return try {
+            val url = URL("https://play.google.com/store/apps/details?id=$packageName&hl=en")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
+                )
+            }
+            var result: String? = null
+            if (conn.responseCode == 200) {
+                val html = conn.inputStream.bufferedReader().use { it.readText() }
+                result = ogImageRegex.find(html)?.groupValues?.getOrNull(1)
+                    ?: playIconRegex.find(html)?.value?.let { "$it=s512" }
+            }
+            conn.disconnect()
+            result
+        } catch (_: Throwable) {
+            null
         }
     }
 }

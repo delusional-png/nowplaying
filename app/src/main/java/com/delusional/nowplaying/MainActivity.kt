@@ -12,8 +12,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CheckCircle
@@ -594,12 +596,15 @@ private fun SettingsScreen(prefs: PrefsStore) {
     var trackAll by remember { mutableStateOf(prefs.trackAllApps) }
     var showPill by remember { mutableStateOf(prefs.showFloatingPill) }
     var bgMedia by remember { mutableStateOf(prefs.trackBackgroundMedia) }
+    var ignoreBrowsers by remember { mutableStateOf(prefs.ignoreBrowsers) }
+    var officialGameIds by remember { mutableStateOf(prefs.useOfficialGameIds) }
     var appIdText by remember { mutableStateOf(prefs.discordAppId.toString()) }
     var savedNote by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -611,6 +616,24 @@ private fun SettingsScreen(prefs: PrefsStore) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                ToggleRow(
+                    title = "Official Discord Game IDs",
+                    subtitle = "Matches games to Discord's catalog for official icons, Streaks, View Game Profile & Play button",
+                    checked = officialGameIds,
+                    onCheckedChange = {
+                        officialGameIds = it
+                        prefs.useOfficialGameIds = it
+                    }
+                )
+                ToggleRow(
+                    title = "Ignore Browsers (Private Tab Safety)",
+                    subtitle = "Never detect Firefox, Chrome, Brave, Edge, etc. or their media tabs",
+                    checked = ignoreBrowsers,
+                    onCheckedChange = {
+                        ignoreBrowsers = it
+                        prefs.ignoreBrowsers = it
+                    }
+                )
                 ToggleRow(
                     title = "Track All Apps",
                     subtitle = "Off = Games, YouTube & music apps only. On = Every app.",
