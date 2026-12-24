@@ -564,6 +564,12 @@ private fun PermissionRow(
     }
 }
 
+private data class InstalledApp(
+    val packageName: String,
+    val label: String,
+    val isSystemGame: Boolean
+)
+
 @Composable
 private fun AppsScreen(prefs: PrefsStore) {
     val context = LocalContext.current
