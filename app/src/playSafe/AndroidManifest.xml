@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Play-Safe edition strips NotificationListenerService so Google Play Protect never blocks it -->
+    <application>
+        <service
+            android:name="com.delusional.nowplaying.service.MediaMonitorService"
+            tools:node="remove" />
+    </application>
+</manifest>

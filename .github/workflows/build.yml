@@ -1,9 +1,13 @@
-name: Build NowPlaying APK
+name: Build NowPlaying APKs
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -12,12 +16,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Discord Social SDK AAR from private vault
+      - name: Download Discord Social SDK AAR & signing keystore from private vault
         env:
           GH_TOKEN: ${{ secrets.DISCORD_SDK_TOKEN }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::error::Missing DISCORD_SDK_TOKEN secret! Add a read-only fine-grained PAT for delusional-png/discord-sdk-vault in repo Settings -> Secrets -> Actions."
+            echo "::error::Missing DISCORD_SDK_TOKEN secret!"
             exit 1
           fi
           mkdir -p app/libs
@@ -42,12 +46,49 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Build Full & Play-Safe Release APKs
+        run: |
+          gradle :app:assembleFullRelease :app:assemblePlaySafeRelease --no-daemon --stacktrace
+          VERSION=$(grep 'versionName =' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          mkdir -p dist
+          cp app/build/outputs/apk/full/release/app-full-release.apk "dist/NowPlaying-v${VERSION}-full.apk"
+          cp app/build/outputs/apk/playSafe/release/app-playSafe-release.apk "dist/NowPlaying-v${VERSION}-play-safe.apk"
+          ls -lh dist/
 
-      - name: Upload APK Artifact
+      - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NowPlaying-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: NowPlaying-apks
+          path: dist/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          python3 - "$TAG" <<'PYEOF'
+          import sys
+          tag = sys.argv[1]
+          notes = f"""## Two APK Editions Available
+
+          - **`NowPlaying-{tag}-full.apk` (Full Edition)** — Tracks Android games, apps, **and** YouTube / Spotify / music titles (uses Notification Access). *Note: Sideloading apps with Notification Access may show a Google Play Protect prompt.*
+          - **`NowPlaying-{tag}-play-safe.apk` (Play-Safe Edition)** — Removes Notification Access completely so **Google Play Protect will not block it** (Play-Store-ready). Tracks **games & apps** via Usage Access, without YouTube/music song titles.
+
+          ## What's New
+          - **Device-Matched Material You Theme:** Automatically matches your device's light/dark theme and system accent color consistently across the whole app.
+          - **In-App Update Detection:** Checks for new GitHub Releases right inside NowPlaying and installs updates directly without opening a browser.
+          - **Clean Adaptive App Icon:** Properly padded adaptive & monochrome icon for sharp cutouts on all launchers and installers.
+          - **Security Hardening:** HTTPS-only network security config, backups disabled, locked-down component exports, and R8 release shrinking/obfuscation.
+          - **Official Game Icons & Steam Fallback:** Matches games against Discord's official game catalog, with Steam artwork fallback for non-catalog games.
+          """
+          with open("release_notes.md", "w") as f:
+              f.write("\n".join(line.lstrip() for line in notes.splitlines()) + "\n")
+          PYEOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk --clobber
+            gh release edit "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" dist/*.apk --title "NowPlaying $TAG" --notes-file release_notes.md
+          fi

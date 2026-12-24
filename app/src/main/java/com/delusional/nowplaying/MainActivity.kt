@@ -6,9 +6,11 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,15 +24,15 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,15 +42,11 @@ import androidx.core.content.ContextCompat
 import com.delusional.nowplaying.data.*
 import com.delusional.nowplaying.discord.DiscordBridge
 import com.delusional.nowplaying.service.PresenceService
+import com.delusional.nowplaying.util.ReleaseUpdate
 import com.delusional.nowplaying.util.SystemChecks
+import com.delusional.nowplaying.util.UpdateChecker
 import kotlinx.coroutines.delay
-
-private val BgDark = Color(0xFF0F1117)
-private val CardDark = Color(0xFF1A1D29)
-private val Blurple = Color(0xFF5865F2)
-private val GreenOnline = Color(0xFF3BA55D)
-private val AmberWarn = Color(0xFFFAA61A)
-private val TextMuted = Color(0xFF9CA3AF)
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val notifPermissionLauncher = registerForActivityResult(
@@ -57,6 +55,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
         DiscordBridge.attachActivity(this)
         val prefs = PrefsStore(this)
@@ -71,15 +70,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    background = BgDark,
-                    surface = CardDark,
-                    primary = Blurple,
-                    onBackground = Color.White,
-                    onSurface = Color.White
-                )
-            ) {
+            NowPlayingTheme {
                 NowPlayingApp(prefs)
             }
         }
@@ -87,30 +78,64 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun NowPlayingTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val darkTheme = isSystemInDarkTheme()
+    val colorScheme = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        darkTheme -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content
+    )
+}
+
+@Composable
 private fun NowPlayingApp(prefs: PrefsStore) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    var availableUpdate by remember { mutableStateOf<ReleaseUpdate?>(null) }
+
+    LaunchedEffect(Unit) {
+        availableUpdate = UpdateChecker.checkForUpdate()
+    }
+
+    val cs = MaterialTheme.colorScheme
+    val navColors = NavigationBarItemDefaults.colors(
+        selectedIconColor = cs.onPrimaryContainer,
+        selectedTextColor = cs.primary,
+        indicatorColor = cs.primaryContainer,
+        unselectedIconColor = cs.onSurfaceVariant,
+        unselectedTextColor = cs.onSurfaceVariant
+    )
 
     Scaffold(
-        containerColor = BgDark,
+        containerColor = cs.background,
         bottomBar = {
-            NavigationBar(containerColor = CardDark) {
+            NavigationBar(containerColor = cs.surfaceContainer) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
-                    label = { Text("Home") }
+                    label = { Text("Home") },
+                    colors = navColors
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     icon = { Icon(Icons.Default.Apps, contentDescription = "Apps") },
-                    label = { Text("Apps & Games") }
+                    label = { Text("Apps & Games") },
+                    colors = navColors
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") }
+                    label = { Text("Settings") },
+                    colors = navColors
                 )
             }
         }
@@ -121,20 +146,104 @@ private fun NowPlayingApp(prefs: PrefsStore) {
                 .padding(padding)
         ) {
             when (selectedTab) {
-                0 -> DashboardScreen(prefs)
+                0 -> DashboardScreen(prefs, availableUpdate)
                 1 -> AppsScreen(prefs)
-                2 -> SettingsScreen(prefs)
+                2 -> SettingsScreen(
+                    prefs = prefs,
+                    availableUpdate = availableUpdate,
+                    onUpdateFound = { availableUpdate = it }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun DashboardScreen(prefs: PrefsStore) {
+private fun UpdateBannerCard(update: ReleaseUpdate) {
     val context = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    var downloading by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var errorMsg by remember { mutableStateOf("") }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = cs.primaryContainer),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    tint = cs.onPrimaryContainer
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Update Available • v${update.versionName}",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        color = cs.onPrimaryContainer
+                    )
+                    Text(
+                        text = "Tap below to download and install directly.",
+                        fontSize = 12.sp,
+                        color = cs.onPrimaryContainer.copy(alpha = 0.8f)
+                    )
+                }
+            }
+
+            if (downloading) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)),
+                    color = cs.primary,
+                    trackColor = cs.surfaceContainerHigh
+                )
+            } else {
+                Button(
+                    onClick = {
+                        downloading = true
+                        errorMsg = ""
+                        scope.launch {
+                            val file = UpdateChecker.downloadApk(context, update) { p ->
+                                progress = p
+                            }
+                            downloading = false
+                            if (file != null) {
+                                UpdateChecker.installApk(context, file)
+                            } else {
+                                errorMsg = "Download failed. Please try again."
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = cs.primary,
+                        contentColor = cs.onPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Update Now")
+                }
+            }
+
+            if (errorMsg.isNotEmpty()) {
+                Text(errorMsg, fontSize = 12.sp, color = cs.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardScreen(prefs: PrefsStore, availableUpdate: ReleaseUpdate?) {
+    val context = LocalContext.current
+    val cs = MaterialTheme.colorScheme
     val isRunning by RuntimeState.isRunning.collectAsState()
     val current by RuntimeState.currentActivity.collectAsState()
-    val sdkStatus by RuntimeState.sdkStatus.collectAsState()
     val sessionsVersion by RuntimeState.sessionsVersion.collectAsState()
 
     var hasUsage by remember { mutableStateOf(SystemChecks.hasUsageAccess(context)) }
@@ -166,22 +275,42 @@ private fun DashboardScreen(prefs: PrefsStore) {
         contentPadding = PaddingValues(vertical = 16.dp)
     ) {
         item {
-            Text(
-                text = "NowPlaying",
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
-            Text(
-                text = "Official Discord Social SDK • Android Rich Presence",
-                fontSize = 13.sp,
-                color = TextMuted
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "NowPlaying",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = cs.onBackground
+                )
+                if (!BuildConfig.HAS_MEDIA_LISTENER) {
+                    Surface(
+                        color = cs.secondaryContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "Play-Safe",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = cs.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (availableUpdate != null) {
+            item {
+                UpdateBannerCard(availableUpdate)
+            }
         }
 
         item {
             Card(
-                colors = CardDefaults.cardColors(containerColor = CardDark),
+                colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -196,12 +325,13 @@ private fun DashboardScreen(prefs: PrefsStore) {
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(if (isRunning) GreenOnline else TextMuted)
+                                    .background(if (isRunning) cs.primary else cs.outline)
                             )
                             Text(
-                                text = if (isRunning) "Broadcasting Active" else "Stopped",
+                                text = if (isRunning) "Active" else "Stopped",
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 16.sp
+                                fontSize = 16.sp,
+                                color = cs.onSurface
                             )
                         }
 
@@ -218,7 +348,8 @@ private fun DashboardScreen(prefs: PrefsStore) {
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isRunning) Color(0xFFED4245) else Blurple
+                                containerColor = if (isRunning) cs.secondaryContainer else cs.primary,
+                                contentColor = if (isRunning) cs.onSecondaryContainer else cs.onPrimary
                             ),
                             shape = RoundedCornerShape(12.dp)
                         ) {
@@ -236,7 +367,7 @@ private fun DashboardScreen(prefs: PrefsStore) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .background(BgDark)
+                            .background(cs.surfaceContainerHigh)
                             .padding(12.dp)
                     ) {
                         if (current != null) {
@@ -246,19 +377,19 @@ private fun DashboardScreen(prefs: PrefsStore) {
                                     text = "${act.kind.verb.uppercase()} ${act.displayName.uppercase()}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Blurple
+                                    color = cs.primary
                                 )
                                 Text(
                                     text = act.displayName,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
+                                    color = cs.onSurface
                                 )
                                 if (act.details.isNotBlank() && act.details != act.displayName) {
                                     Text(
                                         text = act.details,
                                         fontSize = 13.sp,
-                                        color = Color(0xFFD1D5DB),
+                                        color = cs.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -267,7 +398,7 @@ private fun DashboardScreen(prefs: PrefsStore) {
                                     Text(
                                         text = act.state,
                                         fontSize = 12.sp,
-                                        color = TextMuted,
+                                        color = cs.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -275,42 +406,39 @@ private fun DashboardScreen(prefs: PrefsStore) {
                                 Text(
                                     text = "${SystemChecks.formatDuration(nowMs - act.startTimeMs)} elapsed",
                                     fontSize = 12.sp,
-                                    color = GreenOnline,
+                                    color = cs.primary,
                                     fontWeight = FontWeight.Medium
                                 )
                             }
                         } else {
                             Text(
-                                text = if (isRunning) "Open a game or YouTube to broadcast to Discord…" else "Tap Start to begin detecting games, YouTube, and apps.",
+                                text = if (isRunning) "Open a game or app to share your activity on Discord…" else "Tap Start to begin tracking your games and apps.",
                                 fontSize = 13.sp,
-                                color = TextMuted
+                                color = cs.onSurfaceVariant
                             )
                         }
                     }
-
-                    Text(
-                        text = "SDK: $sdkStatus",
-                        fontSize = 12.sp,
-                        color = TextMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
         }
 
         item {
             Card(
-                colors = CardDefaults.cardColors(containerColor = CardDark),
+                colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Setup Checklist", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text(
+                        text = "Setup Checklist",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        color = cs.onSurface
+                    )
 
                     PermissionRow(
                         title = "Discord App Installed",
-                        subtitle = if (discordInstalled) "Found official Discord app" else "Install & sign in to Discord first",
+                        subtitle = if (discordInstalled) "Discord app detected" else "Install & sign in to Discord first",
                         granted = discordInstalled,
                         onClick = {}
                     )
@@ -320,12 +448,14 @@ private fun DashboardScreen(prefs: PrefsStore) {
                         granted = hasUsage,
                         onClick = { SystemChecks.openUsageSettings(context) }
                     )
-                    PermissionRow(
-                        title = "Notification Access (YouTube & Music)",
-                        subtitle = "Reads active video & song titles",
-                        granted = hasNotif,
-                        onClick = { SystemChecks.openNotificationListenerSettings(context) }
-                    )
+                    if (BuildConfig.HAS_MEDIA_LISTENER) {
+                        PermissionRow(
+                            title = "Notification Access (YouTube & Music)",
+                            subtitle = "Reads active video & song titles",
+                            granted = hasNotif,
+                            onClick = { SystemChecks.openNotificationListenerSettings(context) }
+                        )
+                    }
                     PermissionRow(
                         title = "Floating Pill Overlay (Optional)",
                         subtitle = "Shows a mini live timer pill on screen",
@@ -333,8 +463,8 @@ private fun DashboardScreen(prefs: PrefsStore) {
                         onClick = { SystemChecks.openOverlaySettings(context) }
                     )
                     PermissionRow(
-                        title = "Unrestricted Battery (OnePlus / OPPO)",
-                        subtitle = "Stops OxygenOS/ColorOS from pausing background tracking",
+                        title = "Unrestricted Battery",
+                        subtitle = "Keeps background tracking running smoothly",
                         granted = batteryOk,
                         onClick = { SystemChecks.openBatterySettings(context) }
                     )
@@ -348,13 +478,18 @@ private fun DashboardScreen(prefs: PrefsStore) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Recent Sessions", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(
+                    text = "Recent Sessions",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    color = cs.onBackground
+                )
                 if (sessions.isNotEmpty()) {
                     TextButton(onClick = {
                         prefs.clearSessions()
                         RuntimeState.notifySessionsUpdated()
                     }) {
-                        Text("Clear", color = TextMuted)
+                        Text("Clear", color = cs.primary)
                     }
                 }
             }
@@ -365,13 +500,13 @@ private fun DashboardScreen(prefs: PrefsStore) {
                 Text(
                     text = "No completed sessions yet today.",
                     fontSize = 13.sp,
-                    color = TextMuted
+                    color = cs.onSurfaceVariant
                 )
             }
         } else {
             items(sessions) { rec ->
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = CardDark),
+                    colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -383,13 +518,13 @@ private fun DashboardScreen(prefs: PrefsStore) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(rec.displayName, fontWeight = FontWeight.Medium, fontSize = 15.sp)
-                            Text(rec.kind.verb, fontSize = 12.sp, color = TextMuted)
+                            Text(rec.displayName, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = cs.onSurface)
+                            Text(rec.kind.verb, fontSize = 12.sp, color = cs.onSurfaceVariant)
                         }
                         Text(
                             text = SystemChecks.formatDuration(rec.durationMs),
                             fontWeight = FontWeight.SemiBold,
-                            color = Blurple,
+                            color = cs.primary,
                             fontSize = 14.sp
                         )
                     }
@@ -406,27 +541,25 @@ private fun PermissionRow(
     granted: Boolean,
     onClick: () -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = !granted, onClick = onClick)
-            .padding(vertical = 4.dp),
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(vertical = 6.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Icon(
-            imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Warning,
+            imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
             contentDescription = null,
-            tint = if (granted) GreenOnline else AmberWarn,
-            modifier = Modifier.size(20.dp)
+            tint = if (granted) cs.primary else cs.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
         )
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, fontSize = 12.sp, color = TextMuted)
-        }
-        if (!granted) {
-            Text("Enable", color = Blurple, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+            Text(subtitle, fontSize = 12.sp, color = cs.onSurfaceVariant)
         }
     }
 }
@@ -434,40 +567,67 @@ private fun PermissionRow(
 @Composable
 private fun AppsScreen(prefs: PrefsStore) {
     val context = LocalContext.current
-    val apps = remember { SystemChecks.getInstalledLaunchableApps(context) }
+    val cs = MaterialTheme.colorScheme
+    var query by remember { mutableStateOf("") }
     var overrides by remember { mutableStateOf(prefs.getOverrides()) }
-    var search by remember { mutableStateOf("") }
-    var editingApp by remember { mutableStateOf<InstalledAppEntry?>(null) }
+    var editingApp by remember { mutableStateOf<InstalledApp?>(null) }
 
-    val filtered = remember(apps, search) {
-        if (search.isBlank()) apps
-        else apps.filter {
-            it.label.contains(search, ignoreCase = true) ||
-                it.packageName.contains(search, ignoreCase = true)
+    val installed = remember {
+        val pm = context.packageManager
+        val launchIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+            addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        }
+        pm.queryIntentActivities(launchIntent, 0)
+            .mapNotNull { ri ->
+                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == context.packageName) return@mapNotNull null
+                val info = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: return@mapNotNull null
+                val label = pm.getApplicationLabel(info).toString()
+                InstalledApp(
+                    packageName = pkg,
+                    label = label,
+                    isSystemGame = SystemChecks.isSystemGame(info)
+                )
+            }
+            .distinctBy { it.packageName }
+            .sortedWith(compareByDescending<InstalledApp> { it.isSystemGame }.thenBy { it.label.lowercase() })
+    }
+
+    val filtered = remember(query, installed) {
+        if (query.isBlank()) installed
+        else installed.filter {
+            it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true)
         }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        Text("Apps & Games", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Text(
-            text = "Tag custom/sideloaded APKs as games or set custom Discord names.",
-            fontSize = 13.sp,
-            color = TextMuted
+            text = "Apps & Games",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            color = cs.onBackground
         )
+        Text(
+            text = "Toggle tracking or customize how any game/app appears on Discord.",
+            fontSize = 13.sp,
+            color = cs.onSurfaceVariant
+        )
+        Spacer(Modifier.height(10.dp))
 
         OutlinedTextField(
-            value = search,
-            onValueChange = { search = it },
-            placeholder = { Text("Search installed apps…") },
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("Search installed apps or games…") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
         )
+
+        Spacer(Modifier.height(10.dp))
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(filtered, key = { it.packageName }) { app ->
@@ -475,42 +635,39 @@ private fun AppsScreen(prefs: PrefsStore) {
                 val isGame = app.isSystemGame || ov.forceGame
 
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = CardDark),
+                    colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = ov.customName.ifBlank { app.label },
                                 fontWeight = FontWeight.Medium,
                                 fontSize = 15.sp,
+                                color = cs.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = buildString {
-                                    if (isGame) append("Game • ")
-                                    else if (app.isMediaApp) append("Media • ")
-                                    append(app.packageName)
+                                    append(if (isGame) "Game" else "App")
+                                    if (ov.customDetails.isNotBlank()) append(" • ${ov.customDetails}")
                                 },
-                                fontSize = 11.sp,
-                                color = if (isGame) GreenOnline else TextMuted,
+                                fontSize = 12.sp,
+                                color = if (isGame) cs.primary else cs.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-
                         IconButton(onClick = { editingApp = app }) {
-                            Icon(Icons.Default.Edit, contentDescription = "Customize", tint = Blurple)
+                            Icon(Icons.Default.Edit, contentDescription = "Customize", tint = cs.onSurfaceVariant)
                         }
-
                         Switch(
                             checked = ov.enabled,
                             onCheckedChange = { checked ->
@@ -527,23 +684,22 @@ private fun AppsScreen(prefs: PrefsStore) {
 
     editingApp?.let { app ->
         val currentOv = overrides[app.packageName] ?: AppOverride(app.packageName)
+        var forceGame by remember(app.packageName) { mutableStateOf(currentOv.forceGame || app.isSystemGame) }
         var customName by remember(app.packageName) { mutableStateOf(currentOv.customName) }
         var customDetails by remember(app.packageName) { mutableStateOf(currentOv.customDetails) }
         var customImage by remember(app.packageName) { mutableStateOf(currentOv.customImageUrl) }
-        var forceGame by remember(app.packageName) { mutableStateOf(currentOv.forceGame || app.isSystemGame) }
 
         AlertDialog(
             onDismissRequest = { editingApp = null },
-            containerColor = CardDark,
             title = { Text("Customize ${app.label}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Mark as Game")
+                        Text("Treat as Game")
                         Switch(checked = forceGame, onCheckedChange = { forceGame = it })
                     }
                     OutlinedTextField(
@@ -591,8 +747,15 @@ private fun AppsScreen(prefs: PrefsStore) {
 }
 
 @Composable
-private fun SettingsScreen(prefs: PrefsStore) {
+private fun SettingsScreen(
+    prefs: PrefsStore,
+    availableUpdate: ReleaseUpdate?,
+    onUpdateFound: (ReleaseUpdate?) -> Unit
+) {
     val context = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+
     var trackAll by remember { mutableStateOf(prefs.trackAllApps) }
     var showPill by remember { mutableStateOf(prefs.showFloatingPill) }
     var bgMedia by remember { mutableStateOf(prefs.trackBackgroundMedia) }
@@ -601,6 +764,9 @@ private fun SettingsScreen(prefs: PrefsStore) {
     var appIdText by remember { mutableStateOf(prefs.discordAppId.toString()) }
     var savedNote by remember { mutableStateOf("") }
 
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateStatus by remember { mutableStateOf("") }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -608,17 +774,17 @@ private fun SettingsScreen(prefs: PrefsStore) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = cs.onBackground)
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = CardDark),
+            colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 ToggleRow(
                     title = "Official Discord Game IDs",
-                    subtitle = "Matches games to Discord's catalog for official icons, Streaks, View Game Profile & Play button",
+                    subtitle = "Matches games to Discord's catalog for official game icons",
                     checked = officialGameIds,
                     onCheckedChange = {
                         officialGameIds = it
@@ -636,7 +802,7 @@ private fun SettingsScreen(prefs: PrefsStore) {
                 )
                 ToggleRow(
                     title = "Track All Apps",
-                    subtitle = "Off = Games, YouTube & music apps only. On = Every app.",
+                    subtitle = "Off = Games & media apps only. On = Every app.",
                     checked = trackAll,
                     onCheckedChange = {
                         trackAll = it
@@ -645,7 +811,7 @@ private fun SettingsScreen(prefs: PrefsStore) {
                 )
                 ToggleRow(
                     title = "Floating 'Now Playing' Pill",
-                    subtitle = "Show a compact draggable timer pill while broadcasting",
+                    subtitle = "Show a compact draggable timer pill while active",
                     checked = showPill,
                     onCheckedChange = {
                         if (it && !SystemChecks.hasOverlayPermission(context)) {
@@ -655,25 +821,27 @@ private fun SettingsScreen(prefs: PrefsStore) {
                         prefs.showFloatingPill = it
                     }
                 )
-                ToggleRow(
-                    title = "Background Music Detection",
-                    subtitle = "Show Spotify / YouTube Music even when screen is off or on Home",
-                    checked = bgMedia,
-                    onCheckedChange = {
-                        bgMedia = it
-                        prefs.trackBackgroundMedia = it
-                    }
-                )
+                if (BuildConfig.HAS_MEDIA_LISTENER) {
+                    ToggleRow(
+                        title = "Background Music Detection",
+                        subtitle = "Show Spotify / YouTube Music even when screen is off or on Home",
+                        checked = bgMedia,
+                        onCheckedChange = {
+                            bgMedia = it
+                            prefs.trackBackgroundMedia = it
+                        }
+                    )
+                }
             }
         }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = CardDark),
+            colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Discord Application ID", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text("Discord Application ID", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = cs.onSurface)
                 OutlinedTextField(
                     value = appIdText,
                     onValueChange = { appIdText = it.filter { c -> c.isDigit() } },
@@ -694,7 +862,52 @@ private fun SettingsScreen(prefs: PrefsStore) {
                         Text("Save App ID")
                     }
                     if (savedNote.isNotEmpty()) {
-                        Text(savedNote, color = GreenOnline, fontSize = 13.sp)
+                        Text(savedNote, color = cs.primary, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val editionLabel = if (BuildConfig.HAS_MEDIA_LISTENER) "Full Edition" else "Play-Safe Edition"
+                Text("App Updates", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = cs.onSurface)
+                Text(
+                    text = "Installed: v${BuildConfig.VERSION_NAME} ($editionLabel)",
+                    fontSize = 13.sp,
+                    color = cs.onSurfaceVariant
+                )
+
+                if (availableUpdate != null) {
+                    UpdateBannerCard(availableUpdate)
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            enabled = !checkingUpdate,
+                            onClick = {
+                                checkingUpdate = true
+                                updateStatus = ""
+                                scope.launch {
+                                    val found = UpdateChecker.checkForUpdate()
+                                    checkingUpdate = false
+                                    if (found != null) {
+                                        onUpdateFound(found)
+                                        updateStatus = "Update v${found.versionName} found!"
+                                    } else {
+                                        updateStatus = "You're on the latest version."
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(if (checkingUpdate) "Checking…" else "Check for Updates")
+                        }
+                        if (updateStatus.isNotEmpty()) {
+                            Text(updateStatus, fontSize = 13.sp, color = cs.primary)
+                        }
                     }
                 }
             }
@@ -709,14 +922,15 @@ private fun ToggleRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, fontWeight = FontWeight.Medium, fontSize = 15.sp)
-            Text(subtitle, fontSize = 12.sp, color = TextMuted)
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = cs.onSurface)
+            Text(subtitle, fontSize = 12.sp, color = cs.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }

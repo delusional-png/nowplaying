@@ -26,8 +26,8 @@ android {
         applicationId = "com.delusional.nowplaying"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -44,21 +44,36 @@ android {
         }
     }
 
+    flavorDimensions += "edition"
+    productFlavors {
+        create("full") {
+            dimension = "edition"
+            buildConfigField("boolean", "HAS_MEDIA_LISTENER", "true")
+            buildConfigField("String", "EDITION_NAME", "\"full\"")
+        }
+        create("playSafe") {
+            dimension = "edition"
+            buildConfigField("boolean", "HAS_MEDIA_LISTENER", "false")
+            buildConfigField("String", "EDITION_NAME", "\"play-safe\"")
+        }
+    }
+
     signingConfigs {
         create("persistent") {
             val ks = file("nowplaying.jks")
             if (ks.exists()) {
                 storeFile = ks
-                storePassword = "nowplaying123"
-                keyAlias = "nowplaying"
-                keyPassword = "nowplaying123"
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "nowplaying123"
+                keyAlias = System.getenv("KEY_ALIAS") ?: "nowplaying"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: "nowplaying123"
             }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -86,6 +101,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     externalNativeBuild {
