@@ -1,0 +1,2 @@
+-keep class com.discord.socialsdk.** { *; }
+-keep class com.delusional.nowplaying.discord.** { *; }
