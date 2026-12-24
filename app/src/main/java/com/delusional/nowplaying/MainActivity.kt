@@ -275,31 +275,12 @@ private fun DashboardScreen(prefs: PrefsStore, availableUpdate: ReleaseUpdate?) 
         contentPadding = PaddingValues(vertical = 16.dp)
     ) {
         item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "NowPlaying",
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = cs.onBackground
-                )
-                if (!BuildConfig.HAS_MEDIA_LISTENER) {
-                    Surface(
-                        color = cs.secondaryContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = "Play-Safe",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = cs.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-            }
+            Text(
+                text = "NowPlaying",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                color = cs.onBackground
+            )
         }
 
         if (availableUpdate != null) {
@@ -767,8 +748,6 @@ private fun SettingsScreen(
     var bgMedia by remember { mutableStateOf(prefs.trackBackgroundMedia) }
     var ignoreBrowsers by remember { mutableStateOf(prefs.ignoreBrowsers) }
     var officialGameIds by remember { mutableStateOf(prefs.useOfficialGameIds) }
-    var appIdText by remember { mutableStateOf(prefs.discordAppId.toString()) }
-    var savedNote by remember { mutableStateOf("") }
 
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateStatus by remember { mutableStateOf("") }
@@ -847,43 +826,9 @@ private fun SettingsScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Discord Application ID", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = cs.onSurface)
-                OutlinedTextField(
-                    value = appIdText,
-                    onValueChange = { appIdText = it.filter { c -> c.isDigit() } },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(onClick = {
-                        val parsed = appIdText.toLongOrNull()
-                        if (parsed != null && parsed > 0) {
-                            prefs.discordAppId = parsed
-                            DiscordBridge.init(parsed)
-                            savedNote = "Saved!"
-                        } else {
-                            savedNote = "Enter a valid numeric ID"
-                        }
-                    }) {
-                        Text("Save App ID")
-                    }
-                    if (savedNote.isNotEmpty()) {
-                        Text(savedNote, color = cs.primary, fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val editionLabel = if (BuildConfig.HAS_MEDIA_LISTENER) "Full Edition" else "Play-Safe Edition"
                 Text("App Updates", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = cs.onSurface)
                 Text(
-                    text = "Installed: v${BuildConfig.VERSION_NAME} ($editionLabel)",
+                    text = "Installed: v${BuildConfig.VERSION_NAME}",
                     fontSize = 13.sp,
                     color = cs.onSurfaceVariant
                 )
