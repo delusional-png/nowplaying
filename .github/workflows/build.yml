@@ -80,7 +80,7 @@ jobs:
           - **Device-Matched Material You Theme:** Automatically matches your device's light/dark theme and system accent color consistently across the whole app.
           - **In-App Update Detection:** Checks for new GitHub Releases right inside NowPlaying and installs updates directly without opening a browser.
           - **Clean Adaptive App Icon:** Properly padded adaptive & monochrome icon for sharp cutouts on all launchers and installers.
-          - **Security Hardening:** HTTPS-only network security config, backups disabled, locked-down component exports, and R8 release shrinking/obfuscation.
+          - **Privacy-First & Lightweight:** No Discord login or account tokens needed, private browser tabs stay hidden, and compact ~12 MB download.
           - **Official Game Icons & Steam Fallback:** Matches games against Discord's official game catalog, with Steam artwork fallback for non-catalog games.
           """
           with open("release_notes.md", "w") as f:

@@ -17,4 +17,4 @@ NowPlaying ships in two editions on every [GitHub Release](https://github.com/de
 - **Private Tab Safety**—ignores browsers by default and filters private/incognito media notifications.
 - **Material You Dynamic Theme**—matches your device's light/dark mode and system accent color consistently across the entire app.
 - **In-App Updates**—automatically detects new releases and installs updates directly inside the app.
-- **Hardened & Private**—no Discord account tokens, HTTPS-only network policy, backups disabled, and R8 release hardening.
+- **Privacy-First & Lightweight**—no Discord login or account tokens required, private browser tabs stay hidden, and compact ~12 MB install.
