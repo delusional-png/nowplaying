@@ -284,14 +284,15 @@ class PresenceService : Service() {
             }
 
             val fgOv = overrides[fgPkg]
-            if (fgOv?.enabled == false) {
-                return null
-            }
-
             val fgInfo = runCatching { packageManager.getApplicationInfo(fgPkg, 0) }.getOrNull()
             val defaultLabel = fgInfo?.let { packageManager.getApplicationLabel(it).toString() } ?: fgPkg
             val displayName = fgOv?.customName?.takeIf { it.isNotBlank() } ?: defaultLabel
             val isGame = (fgOv?.forceGame == true) || (fgInfo != null && SystemChecks.isSystemGame(fgInfo))
+            val isEnabled = fgOv?.enabled ?: SystemChecks.isDefaultEnabledApp(fgPkg, isGame)
+
+            if (!isEnabled && !prefs.trackAllApps) {
+                return null
+            }
 
             // 1. Clean game card: NEVER mix background YouTube/music titles onto a game!
             if (isGame) {
@@ -309,12 +310,12 @@ class PresenceService : Service() {
                 )
             }
 
-            // 2. Non-game foreground app (YouTube, Spotify, or tracked app)
+            // 2. Non-game foreground app (YouTube, Spotify, explicitly enabled app, or Track All Apps)
             val isVideo = fgPkg in SystemChecks.VIDEO_PACKAGES
             val isMusic = fgPkg in SystemChecks.MUSIC_PACKAGES
             val mediaMatches = safeMedia != null && safeMedia.packageName == fgPkg
 
-            val shouldTrack = isVideo || isMusic || mediaMatches || prefs.trackAllApps
+            val shouldTrack = isVideo || isMusic || mediaMatches || (fgOv?.enabled == true) || prefs.trackAllApps
             if (shouldTrack) {
                 val kind = when {
                     isVideo -> ActivityKind.WATCHING

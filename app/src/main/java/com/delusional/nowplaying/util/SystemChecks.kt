@@ -38,6 +38,37 @@ object SystemChecks {
         "com.aspiro.tidal"
     )
 
+    val BROWSER_PACKAGES = setOf(
+        "org.mozilla.firefox",
+        "org.mozilla.firefox_beta",
+        "org.mozilla.fenix",
+        "org.mozilla.focus",
+        "com.android.chrome",
+        "com.chrome.beta",
+        "com.chrome.dev",
+        "com.chrome.canary",
+        "com.brave.browser",
+        "com.microsoft.emmx",
+        "com.opera.browser",
+        "com.opera.gx",
+        "com.opera.mini.native",
+        "com.kiwibrowser.browser",
+        "com.sec.android.app.sbrowser",
+        "com.vivaldi.browser",
+        "com.duckduckgo.mobile.android",
+        "org.torproject.torbrowser",
+        "com.UCMobile.intl",
+        "com.heytap.browser",
+        "com.coloros.browser"
+    )
+
+    fun isDefaultEnabledApp(packageName: String, isSystemGame: Boolean): Boolean {
+        return isSystemGame ||
+            packageName in VIDEO_PACKAGES ||
+            packageName in MUSIC_PACKAGES ||
+            packageName in BROWSER_PACKAGES
+    }
+
     fun hasUsageAccess(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

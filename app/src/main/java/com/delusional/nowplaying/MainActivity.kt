@@ -577,7 +577,11 @@ private fun AppsScreen(prefs: PrefsStore) {
                 )
             }
             .distinctBy { it.packageName }
-            .sortedWith(compareByDescending<InstalledApp> { it.isSystemGame }.thenBy { it.label.lowercase() })
+            .sortedWith(
+                compareByDescending<InstalledApp> { it.isSystemGame }
+                    .thenByDescending { SystemChecks.isDefaultEnabledApp(it.packageName, it.isSystemGame) }
+                    .thenBy { it.label.lowercase() }
+            )
     }
 
     val filtered = remember(query, installed) {
@@ -618,7 +622,8 @@ private fun AppsScreen(prefs: PrefsStore) {
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(filtered, key = { it.packageName }) { app ->
-                val ov = overrides[app.packageName] ?: AppOverride(app.packageName)
+                val defaultEnabled = SystemChecks.isDefaultEnabledApp(app.packageName, app.isSystemGame)
+                val ov = overrides[app.packageName] ?: AppOverride(app.packageName, enabled = defaultEnabled)
                 val isGame = app.isSystemGame || ov.forceGame
 
                 Card(
@@ -670,7 +675,8 @@ private fun AppsScreen(prefs: PrefsStore) {
     }
 
     editingApp?.let { app ->
-        val currentOv = overrides[app.packageName] ?: AppOverride(app.packageName)
+        val defaultEnabled = SystemChecks.isDefaultEnabledApp(app.packageName, app.isSystemGame)
+        val currentOv = overrides[app.packageName] ?: AppOverride(app.packageName, enabled = defaultEnabled)
         var forceGame by remember(app.packageName) { mutableStateOf(currentOv.forceGame || app.isSystemGame) }
         var customName by remember(app.packageName) { mutableStateOf(currentOv.customName) }
         var customDetails by remember(app.packageName) { mutableStateOf(currentOv.customDetails) }
